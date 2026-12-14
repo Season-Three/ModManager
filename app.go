@@ -1,19 +1,25 @@
 package main
 
 import (
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"io"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 )
 
-// App struct
 type App struct {
-	ctx context.Context
+	dir    string
+	groups []Feature
+
+	mu    sync.Mutex // Serialize scans and changes from concurrent UI requests.
+	cache map[string]modFile
+
+	hashFile func(string) (string, error)
+	rename   func(string, string) error
 }
 
 // Feature describes one toggleable modpack feature group.
@@ -26,6 +32,7 @@ type Feature struct {
 // ModStatus describes one mod file inside a feature, for the expanded view.
 type ModStatus struct {
 	DisplayName string `json:"displayName"`
+	FileName    string `json:"fileName"`
 	Enabled     bool   `json:"enabled"`
 	Found       bool   `json:"found"`
 }
@@ -41,7 +48,7 @@ type FeatureStatus struct {
 var features = []Feature{
 	{
 		Name:        "动画拓展",
-		Description: "增加角色动作、攻击动画和过渡效果，让游戏表现更加生动。",
+		Description: "丰富角色动作，让攻击和动作衔接更自然。",
 		Hashes: []string{
 			"cbf33a7187aaa36f1920bc21c6bcfe65f8e1cbd7338b7357e960d63552804d2b",
 			"07ff1b184ad9fcb9c540d3bb8d004d903474f90c195e4e3ce00be56faac243b8",
@@ -49,7 +56,7 @@ var features = []Feature{
 	},
 	{
 		Name:        "氛围优化",
-		Description: "改善渲染效果与画面细节，提升整体氛围。",
+		Description: "优化场景渲染，丰富画面细节。",
 		Hashes: []string{
 			"bf30dcef0104da257fef756463d90820929efcaae6c0f1d34589b383fc420340",
 			"14d44503562adc0228b0dcbbe2532b1af6d55afe9930e9565c574b3347bc70b7",
@@ -62,7 +69,7 @@ var features = []Feature{
 	},
 	{
 		Name:        "性能优化",
-		Description: "改善游戏性能，提升运行效率和稳定性，推荐保持开启。",
+		Description: "提升流畅度和稳定性，建议保持开启。",
 		Hashes: []string{
 			"c161d70a670dcade5d04a38e33cf0aefb73ce70f74b2576a4d40d480a3389e1e",
 			"b3d76f1deb9adc4012721ed56f9869d49da7b0c0e57b42a85029fe291ac200ca",
@@ -75,151 +82,174 @@ var features = []Feature{
 
 const modsDir = "mods"
 
-// NewApp creates a new App application struct
 func NewApp() *App {
-	return &App{}
-}
-
-func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
-}
-
-func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
+	exe, err := os.Executable()
 	if err != nil {
-		return "", err
+		// Never fall back to an unrelated working directory.
+		return newApp("", features)
 	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return newApp(filepath.Join(filepath.Dir(exe), modsDir), features)
 }
 
-func isModFile(name string) bool {
-	return strings.HasSuffix(name, ".jar") || strings.HasSuffix(name, ".jar.disabled")
+func newApp(dir string, groups []Feature) *App {
+	return &App{
+		dir:      dir,
+		groups:   groups,
+		cache:    make(map[string]modFile),
+		hashFile: sha256File,
+		rename:   renameNoReplace,
+	}
 }
 
-// buildHashIndex maps sha256 -> absolute file path for every jar/jar.disabled in mods/.
-func buildHashIndex() map[string]string {
-	index := map[string]string{}
-
-	entries, err := os.ReadDir(modsDir)
-	if err != nil {
-		return index
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() || !isModFile(entry.Name()) {
-			continue
-		}
-
-		path := filepath.Join(modsDir, entry.Name())
-
-		hash, err := sha256File(path)
-		if err != nil {
-			continue
-		}
-
-		index[hash] = path
-	}
-
-	return index
-}
-
-// displayName extracts a readable label from a mod filename, preferring a
-// trailing Chinese tag if the filename carries one (e.g. "sodium-...jar-钠").
+// Prefer the final Chinese label in names such as "sodium-0.6-钠.jar".
 func displayName(path string) string {
 	name := filepath.Base(path)
-	name = strings.TrimSuffix(name, ".disabled")
-	name = strings.TrimSuffix(name, ".jar")
-
+	if ext := filepath.Ext(name); strings.EqualFold(ext, ".disabled") {
+		name = strings.TrimSuffix(name, ext)
+	}
+	if isEnabled(name) {
+		name = name[:len(name)-len(".jar")]
+	}
 	if idx := strings.LastIndex(name, "-"); idx != -1 {
 		tail := name[idx+1:]
-		if containsHan(tail) {
+		if strings.ContainsFunc(tail, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
 			return tail
 		}
 	}
-
 	return name
 }
 
-func containsHan(s string) bool {
-	for _, r := range s {
-		if unicode.Is(unicode.Han, r) {
-			return true
+func (a *App) statuses(files []modFile) []FeatureStatus {
+	// Keep all copies of configured mods without allocating a list for every
+	// unrelated file in a large modpack.
+	byHash := make(map[string][]string)
+	for _, group := range a.groups {
+		for _, hash := range group.Hashes {
+			byHash[hash] = nil
 		}
 	}
-	return false
-}
+	for _, file := range files {
+		if names, managed := byHash[file.hash]; managed {
+			byHash[file.hash] = append(names, file.name)
+		}
+	}
 
-// GetFeatureStatuses returns the render model for every feature card.
-func (a *App) GetFeatureStatuses() []FeatureStatus {
-	index := buildHashIndex()
-	result := make([]FeatureStatus, 0, len(features))
-
-	for _, feature := range features {
+	result := make([]FeatureStatus, 0, len(a.groups))
+	for _, group := range a.groups {
 		status := FeatureStatus{
-			Name:        feature.Name,
-			Description: feature.Description,
-			Mods:        make([]ModStatus, 0, len(feature.Hashes)),
+			Name:        group.Name,
+			Description: group.Description,
+			Mods:        make([]ModStatus, 0, len(group.Hashes)),
 		}
-
-		for _, hash := range feature.Hashes {
-			path, found := index[hash]
-
-			if !found {
+		for _, hash := range group.Hashes {
+			names := byHash[hash]
+			if len(names) == 0 {
 				status.Mods = append(status.Mods, ModStatus{
-					DisplayName: "（未找到对应文件）",
-					Enabled:     false,
-					Found:       false,
+					DisplayName: fmt.Sprintf("未找到模组 · %.8s", hash),
 				})
-				continue
 			}
-
-			enabled := strings.HasSuffix(path, ".jar")
-
-			if enabled {
-				status.Enabled = true
+			for _, name := range names {
+				enabled := isEnabled(name)
+				status.Enabled = status.Enabled || enabled
+				status.Mods = append(status.Mods, ModStatus{
+					DisplayName: displayName(name),
+					FileName:    name,
+					Enabled:     enabled,
+					Found:       true,
+				})
 			}
-
-			status.Mods = append(status.Mods, ModStatus{
-				DisplayName: displayName(path),
-				Enabled:     enabled,
-				Found:       true,
-			})
 		}
-
 		result = append(result, status)
 	}
-
 	return result
 }
 
-// ToggleFeature enables or disables every mod belonging to the feature at
-// featureIndex by renaming between .jar and .jar.disabled.
-func (a *App) ToggleFeature(featureIndex int, enabled bool) []FeatureStatus {
-	if featureIndex < 0 || featureIndex >= len(features) {
-		return a.GetFeatureStatuses()
+func (a *App) GetFeatureStatuses() ([]FeatureStatus, error) {
+	files, err := a.scan()
+	if err != nil {
+		return nil, err
+	}
+	return a.statuses(files), nil
+}
+
+type modChange struct {
+	file *modFile
+	from string
+	to   string
+}
+
+// ToggleFeature checks all destinations before the first change, then updates
+// the snapshot in memory so the UI does not need to request a second scan.
+func (a *App) ToggleFeature(featureIndex int, enabled bool) ([]FeatureStatus, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if featureIndex < 0 || featureIndex >= len(a.groups) {
+		return nil, errors.New("功能分组不存在，请刷新后重试")
+	}
+	files, err := a.scanLocked()
+	if err != nil {
+		return nil, err
 	}
 
-	index := buildHashIndex()
-
-	for _, hash := range features[featureIndex].Hashes {
-		path, found := index[hash]
-		if !found {
+	group := a.groups[featureIndex]
+	var changes []modChange
+	found := false
+	for i, file := range files {
+		if !slices.Contains(group.Hashes, file.hash) {
 			continue
 		}
-
-		if enabled && strings.HasSuffix(path, ".jar.disabled") {
-			os.Rename(path, strings.TrimSuffix(path, ".disabled"))
-		} else if !enabled && strings.HasSuffix(path, ".jar") {
-			os.Rename(path, path+".disabled")
+		found = true
+		if isEnabled(file.name) == enabled {
+			continue
 		}
+		name := file.name + ".disabled"
+		if enabled {
+			name = file.name[:len(file.name)-len(".disabled")]
+		}
+		target := filepath.Join(a.dir, name)
+		if _, err := os.Lstat(target); err == nil {
+			return nil, fmt.Errorf("已存在同名文件 %s，请先处理冲突", name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("无法检查目标文件 %s：%w", name, err)
+		}
+		source := filepath.Join(a.dir, file.name)
+		// Another program may have replaced the file during the initial scan.
+		if info, err := os.Lstat(source); err != nil {
+			return nil, fmt.Errorf("无法检查模组 %s：%w", file.name, err)
+		} else if !file.matches(info) {
+			return nil, fmt.Errorf("模组 %s 已变更，请刷新后重试", file.name)
+		}
+		changes = append(changes, modChange{file: &files[i], from: source, to: target})
+	}
+	if !found {
+		return nil, fmt.Errorf("未找到「%s」对应的模组，请检查 mods 文件夹", group.Name)
 	}
 
-	return a.GetFeatureStatuses()
+	for i, change := range changes {
+		if err := a.rename(change.from, change.to); err != nil {
+			cause := fmt.Errorf("无法重命名 %s，请关闭游戏后重试：%w", change.file.name, err)
+			return nil, errors.Join(cause, a.rollback(changes[:i]))
+		}
+	}
+	for _, change := range changes {
+		delete(a.cache, change.file.name)
+		change.file.name = filepath.Base(change.to)
+		a.cache[change.file.name] = *change.file
+	}
+	return a.statuses(files), nil
+}
+
+func (a *App) rollback(changes []modChange) error {
+	var result error
+	for i := len(changes) - 1; i >= 0; i-- {
+		change := changes[i]
+		if err := a.rename(change.to, change.from); err != nil {
+			result = errors.Join(result, fmt.Errorf("还原 %s 失败，请检查 mods 文件夹：%w", change.file.name, err))
+		}
+	}
+	if result != nil {
+		clear(a.cache)
+	}
+	return result
 }

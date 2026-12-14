@@ -1,26 +1,47 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8"/>
-    <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
     <title>TownStory 整合包模组管理</title>
 </head>
 <body>
-<div id="app">
-    <header class="topbar">
-        <h1>TownStory 整合包功能管理</h1>
-        <span class="status-badge" id="status-badge"></span>
-    </header>
-
-    <div class="notice">
-        <span class="notice-icon" id="notice-icon"></span>
-        修改开关后，需要完全退出并重新启动 Minecraft 游戏才会生效，推荐在游戏关闭时调整
-    </div>
-
-    <main class="card-list" id="card-list"></main>
-
-    <footer class="footer">TownStory · 整合包模组管理</footer>
-</div>
-<script src="./src/main.js" type="module"></script>
+    <main>
+        <header>
+            <div class="title">
+                <h1>模组管理</h1>
+                <p id="summary" role="status">正在扫描...</p>
+            </div>
+            <button id="folder" class="action" title="打开 mods 文件夹">打开目录</button>
+            <button id="refresh" class="action" aria-label="刷新" title="刷新模组状态 (F5)" aria-keyshortcuts="F5 Control+r"></button>
+        </header>
+        <div id="error" role="alert" hidden></div>
+        <div id="groups"></div>
+        <footer>请在游戏关闭时调整，重启 Minecraft 后生效。</footer>
+    </main>
+    <template id="group">
+        <section class="card">
+            <div class="controls">
+                <button class="details" aria-expanded="false">
+                    <span class="icon"></span>
+                    <span class="copy">
+                        <span class="heading">
+                            <strong></strong>
+                            <span class="count"></span>
+                            <span class="missing"></span>
+                        </span>
+                        <span class="description"></span>
+                    </span>
+                </button>
+                <button class="toggle" role="switch">
+                    <span class="state"></span>
+                    <span class="track" aria-hidden="true"></span>
+                </button>
+            </div>
+            <ul class="mods" hidden></ul>
+        </section>
+    </template>
+    <script src="./src/main.js" type="module"></script>
 </body>
 </html>
